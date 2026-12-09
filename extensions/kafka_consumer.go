@@ -25,8 +25,10 @@ package extensions
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
@@ -54,6 +56,9 @@ type KafkaConsumer struct {
 	pendingMessagesWG              *sync.WaitGroup
 	stopChannel                    chan struct{}
 	HandleAllMessagesBeforeExiting bool
+	PollWatchdogTimeout            time.Duration
+	lastPoll                       atomic.Int64
+	exit                           func(int)
 }
 
 // NewKafkaConsumer for creating a new KafkaConsumer instance
@@ -68,6 +73,7 @@ func NewKafkaConsumer(
 		Logger:            logger.WithField("source", "extensions.KafkaConsumer").Logger,
 		pendingMessagesWG: nil,
 		stopChannel:       stopChannel,
+		exit:              os.Exit,
 	}
 	var client interfaces.KafkaConsumerClient
 	if len(clientOrNil) == 1 {
@@ -90,6 +96,7 @@ func (q *KafkaConsumer) loadConfigurationDefaults() {
 	q.Config.SetDefault("queue.sessionTimeout", 6000)
 	q.Config.SetDefault("queue.offsetResetStrategy", "latest")
 	q.Config.SetDefault("queue.handleAllMessagesBeforeExiting", true)
+	q.Config.SetDefault("queue.pollWatchdogTimeout", 300)
 }
 
 func (q *KafkaConsumer) configure(client interfaces.KafkaConsumerClient) error {
@@ -103,6 +110,7 @@ func (q *KafkaConsumer) configure(client interfaces.KafkaConsumerClient) error {
 	q.Topics = q.Config.GetStringSlice("queue.topics")
 	q.ChannelSize = q.Config.GetInt("queue.channelSize")
 	q.HandleAllMessagesBeforeExiting = q.Config.GetBool("queue.handleAllMessagesBeforeExiting")
+	q.PollWatchdogTimeout = time.Duration(q.Config.GetInt("queue.pollWatchdogTimeout")) * time.Second
 
 	q.msgChan = make(chan interfaces.KafkaMessage, q.ChannelSize)
 
@@ -234,6 +242,11 @@ func (q *KafkaConsumer) ConsumeLoop(ctx context.Context) error {
 
 	l.Info("successfully subscribed to topics")
 
+	q.lastPoll.Store(time.Now().UnixNano())
+	if q.PollWatchdogTimeout > 0 {
+		go q.pollWatchdog(ctx)
+	}
+
 	//nolint[:gosimple]
 	for {
 		select {
@@ -244,6 +257,7 @@ func (q *KafkaConsumer) ConsumeLoop(ctx context.Context) error {
 			l.Info("context done. Will stop consuming messages.")
 			return nil
 		default:
+			q.lastPoll.Store(time.Now().UnixNano())
 			message, err := q.Consumer.ReadMessage(100 * time.Millisecond)
 			if message == nil && err.(kafka.Error).IsTimeout() {
 				continue
@@ -257,6 +271,30 @@ func (q *KafkaConsumer) ConsumeLoop(ctx context.Context) error {
 		}
 	}
 
+}
+
+func (q *KafkaConsumer) pollWatchdog(ctx context.Context) {
+	ticker := time.NewTicker(q.PollWatchdogTimeout / 10)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-q.stopChannel:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			since := time.Since(time.Unix(0, q.lastPoll.Load()))
+			if since > q.PollWatchdogTimeout {
+				q.Logger.WithFields(logrus.Fields{
+					"method":        "pollWatchdog",
+					"sinceLastPoll": since.String(),
+					"timeout":       q.PollWatchdogTimeout.String(),
+				}).Error("consume loop stopped polling Kafka, exiting")
+				q.exit(1)
+				return
+			}
+		}
+	}
 }
 
 func (q *KafkaConsumer) receiveMessage(topicPartition kafka.TopicPartition, value []byte) {

@@ -170,6 +170,72 @@ var _ = Describe("Kafka Extension", func() {
 				Expect(cnf.GetInt("queue.sessionTimeout")).To(Equal(6000))
 				Expect(cnf.GetString("queue.offsetResetStrategy")).To(Equal("latest"))
 				Expect(cnf.GetBool("queue.handleAllMessagesBeforeExiting")).To(BeTrue())
+				Expect(cnf.GetInt("queue.pollWatchdogTimeout")).To(Equal(300))
+			})
+		})
+
+		Describe("Poll watchdog", func() {
+			var exitCodes chan int
+
+			newWatchdogConsumer := func(channelSize int, timeout time.Duration) {
+				config := viper.New()
+				config.Set("queue.topics", []string{"com.games.test"})
+				config.Set("queue.brokers", "localhost:9941")
+				config.Set("queue.group", "testGroup")
+				config.Set("queue.sessionTimeout", 6000)
+				config.Set("queue.offsetResetStrategy", "latest")
+				config.Set("queue.handleAllMessagesBeforeExiting", true)
+				config.Set("queue.channelSize", channelSize)
+
+				var err error
+				consumer, err = NewKafkaConsumer(config, logger, make(chan struct{}), kafkaConsumerClientMock)
+				Expect(err).NotTo(HaveOccurred())
+
+				exitCodes = make(chan int, 1)
+				consumer.exit = func(code int) { exitCodes <- code }
+				consumer.PollWatchdogTimeout = timeout
+			}
+
+			publishMessage := func() {
+				topic := "push-games_apns-single"
+				publishEvent(&kafka.Message{
+					TopicPartition: kafka.TopicPartition{Topic: &topic, Partition: 1},
+					Value:          []byte("test"),
+				})
+			}
+
+			It("should exit when the consume loop stops polling", func() {
+				newWatchdogConsumer(0, 300*time.Millisecond)
+				startConsuming()
+				defer consumer.StopConsuming()
+				publishMessage()
+
+				Eventually(exitCodes, 2*time.Second).Should(Receive(Equal(1)))
+			})
+
+			It("should not exit while the consume loop polls", func() {
+				newWatchdogConsumer(100, 300*time.Millisecond)
+				startConsuming()
+				defer consumer.StopConsuming()
+
+				Consistently(exitCodes, 1*time.Second).ShouldNot(Receive())
+			})
+
+			It("should not start when the timeout is 0", func() {
+				newWatchdogConsumer(0, 0)
+				startConsuming()
+				defer consumer.StopConsuming()
+				publishMessage()
+
+				Consistently(exitCodes, 1*time.Second).ShouldNot(Receive())
+			})
+
+			It("should stop when consuming stops", func() {
+				newWatchdogConsumer(100, 300*time.Millisecond)
+				startConsuming()
+				consumer.StopConsuming()
+
+				Consistently(exitCodes, 1*time.Second).ShouldNot(Receive())
 			})
 		})
 
